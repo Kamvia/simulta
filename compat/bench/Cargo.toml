@@ -1,0 +1,16 @@
+# File: simulta/compat/bench/Cargo.toml
+# The same program against upstream rayon and against rayon on simulta; see
+# scripts/bench-compat.sh, which builds it once plain and once with `[patch]` overrides.
+[package]
+name = "compat-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rayon = "1.12"
+
+[profile.release]
+debug = false
+
+[workspace]

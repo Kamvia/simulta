@@ -1,0 +1,68 @@
+# File: simulta/Cargo.toml
+[workspace]
+resolver = "3"
+exclude = ["fuzz", "compat"]
+members = [
+    "crates/simulta-core",
+    "crates/simulta-iter",
+    "crates/simulta-async",
+    "crates/simulta-pipeline",
+    "crates/simulta-arrow",
+    "crates/simulta",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Kamvia/simulta"
+readme = "README.md"
+keywords = ["parallel", "thread-pool", "work-stealing", "rayon"]
+categories = ["concurrency"]
+publish = false
+
+[workspace.dependencies]
+simulta-core = { path = "crates/simulta-core", version = "0.1.0", default-features = false }
+simulta-iter = { path = "crates/simulta-iter", version = "0.1.0" }
+simulta-async = { path = "crates/simulta-async", version = "0.1.0" }
+simulta-pipeline = { path = "crates/simulta-pipeline", version = "0.1.0" }
+simulta-arrow = { path = "crates/simulta-arrow", version = "0.1.0" }
+arrow-array = "60.2.0"
+arrow-buffer = "60.2.0"
+arrow-cast = "60.2.0"
+arrow-row = "60.2.0"
+arrow-schema = "60.2.0"
+arrow-select = "60.2.0"
+ahash = "0.8.13"
+hashbrown = "0.17.2"
+futures = "0.3.34"
+crossbeam-deque = "0.8.8"
+crossbeam-utils = "0.8.23"
+crossbeam-channel = "0.5.17"
+core_affinity = "0.8.3"
+libc = "0.2.191"
+windows-sys = "0.61.2"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
+tracing = "0.1.44"
+criterion = "0.8.2"
+rayon = "1.12.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1

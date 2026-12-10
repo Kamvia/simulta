@@ -1,0 +1,13 @@
+# File: simulta/compat/Cargo.toml
+# Drop-in rayon: upstream `rayon` unchanged on top of a `rayon-core` implemented with
+# simulta-core. Other projects use it with:
+#   [patch.crates-io]
+#   rayon = { path = "<simulta>/compat/rayon" }
+#   rayon-core = { path = "<simulta>/compat/rayon-core" }
+[workspace]
+resolver = "2"
+members = ["rayon-core", "rayon"]
+exclude = ["bench"]
+
+[patch.crates-io]
+rayon-core = { path = "rayon-core" }

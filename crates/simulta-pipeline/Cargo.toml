@@ -1,0 +1,24 @@
+# File: simulta/crates/simulta-pipeline/Cargo.toml
+[package]
+name = "simulta-pipeline"
+description = "Bounded, backpressured, core-pinned dataflow pipelines with stateful operators"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[features]
+# Entry points for the fuzz targets; not a public API.
+fuzzing = []
+
+[dependencies]
+simulta-core.workspace = true
+crossbeam-channel.workspace = true
+
+[lints]
+workspace = true

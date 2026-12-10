@@ -1,0 +1,42 @@
+# File: simulta/fuzz/Cargo.toml
+[package]
+name = "simulta-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+simulta-core = { path = "../crates/simulta-core", default-features = false, features = ["fuzzing"] }
+simulta-pipeline = { path = "../crates/simulta-pipeline", features = ["fuzzing"] }
+
+[[bin]]
+name = "windows_topology"
+path = "fuzz_targets/windows_topology.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cpu_list"
+path = "fuzz_targets/cpu_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keyed_restore"
+path = "fuzz_targets/keyed_restore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stage_path"
+path = "fuzz_targets/stage_path.rs"
+test = false
+doc = false
+bench = false

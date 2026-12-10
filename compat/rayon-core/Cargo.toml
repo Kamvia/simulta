@@ -1,0 +1,28 @@
+# File: simulta/compat/rayon-core/Cargo.toml
+[package]
+name = "rayon-core"
+# Matches the upstream release whose API this crate implements, so `[patch]` applies.
+version = "1.13.0"
+edition = "2024"
+rust-version = "1.88"
+description = "rayon-core API implemented on the simulta scheduler"
+license = "MIT OR Apache-2.0"
+links = "rayon-core"
+build = "build.rs"
+
+[features]
+# Accepted for compatibility with rayon's feature list; no effect.
+web_spin_lock = []
+
+[dependencies]
+simulta-core = { path = "../../crates/simulta-core", default-features = false }
+
+# Upstream rayon-core's test dependencies, for its test suite under tests/.
+[dev-dependencies]
+rand = "0.9"
+rand_xorshift = "0.4"
+scoped-tls = "1.0"
+crossbeam-utils = "0.8"
+
+[target."cfg(unix)".dev-dependencies]
+libc = "0.2"

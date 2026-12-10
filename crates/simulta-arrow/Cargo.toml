@@ -1,0 +1,35 @@
+# File: simulta/crates/simulta-arrow/Cargo.toml
+[package]
+name = "simulta-arrow"
+description = "Morsel-driven parallel Arrow kernels on the simulta runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+simulta-core.workspace = true
+simulta-iter.workspace = true
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-cast.workspace = true
+arrow-row.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+ahash.workspace = true
+hashbrown.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "kernels"
+harness = false
+
+[lints]
+workspace = true

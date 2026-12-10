@@ -1,0 +1,19 @@
+# File: simulta/crates/simulta-iter/Cargo.toml
+[package]
+name = "simulta-iter"
+description = "Parallel iterators on the simulta runtime, API-compatible with the common rayon subset"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+simulta-core.workspace = true
+
+[lints]
+workspace = true

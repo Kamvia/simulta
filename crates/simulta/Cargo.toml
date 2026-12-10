@@ -1,0 +1,50 @@
+# File: simulta/crates/simulta/Cargo.toml
+[package]
+name = "simulta"
+description = "Production-grade data parallelism: work stealing, priority lanes, async bridge, pipelines, metrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[features]
+default = ["async", "pipeline", "config"]
+async = ["dep:simulta-async"]
+pipeline = ["dep:simulta-pipeline"]
+config = ["simulta-core/config"]
+tracing = ["simulta-core/tracing"]
+arrow = ["dep:simulta-arrow"]
+
+[dependencies]
+simulta-core = { workspace = true, default-features = false }
+simulta-iter.workspace = true
+simulta-async = { workspace = true, optional = true }
+simulta-pipeline = { workspace = true, optional = true }
+simulta-arrow = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion.workspace = true
+rayon.workspace = true
+simulta-arrow.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+
+[[bench]]
+name = "versus_rayon"
+harness = false
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "features"
+harness = false
+
+[[bench]]
+name = "arenas"
+harness = false
