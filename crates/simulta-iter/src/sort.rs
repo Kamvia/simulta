@@ -1,3 +1,4 @@
+// File: simulta/crates/simulta-iter/src/sort.rs
 use std::cmp::{self, Ordering};
 use std::mem::{self, MaybeUninit};
 use std::ptr;
@@ -159,6 +160,8 @@ impl<T: Send> ParallelSliceMut<T> for [T] {
 // via rayon, with simulta_core::join for parallelism.
 // ---------------------------------------------------------------------------
 
+/// Writes a value held outside the slice back into the slot left empty for it, on every exit
+/// path including a panic in the comparator.
 struct InsertionHole<T> {
     src: *const T,
     dest: *mut T,
@@ -166,12 +169,20 @@ struct InsertionHole<T> {
 
 impl<T> Drop for InsertionHole<T> {
     fn drop(&mut self) {
+        // SAFETY: `src` points to a value read out of the slice (kept alive and undropped in a
+        // `ManuallyDrop` by the creator of the guard) and `dest` to the slot it left, a different
+        // location of the same slice. Copying it back makes the slice a permutation of its
+        // original elements again, so each element is owned exactly once.
         unsafe {
             ptr::copy_nonoverlapping(self.src, self.dest, 1);
         }
     }
 }
 
+/// Shifts the last element of `v` left until `v` is sorted, given `v[..len - 1]` is sorted.
+///
+/// # Safety
+/// `v.len() >= 2`.
 unsafe fn insert_tail<T, F>(v: &mut [T], is_less: &F)
 where
     F: Fn(&T, &T) -> bool,
@@ -179,14 +190,14 @@ where
     debug_assert!(v.len() >= 2);
     let arr_ptr = v.as_mut_ptr();
     let i = v.len() - 1;
+    // SAFETY: `v.len() >= 2` (caller contract), so `i >= 1` and every offset used, `0..=i`, is
+    // in bounds. The last element is moved out into `tmp` and `hole` always points at the one
+    // empty slot; its drop writes `tmp` back there on every exit, including a panic in `is_less`.
     unsafe {
         let i_ptr = arr_ptr.add(i);
         if is_less(&*i_ptr, &*i_ptr.sub(1)) {
             let tmp = mem::ManuallyDrop::new(ptr::read(i_ptr));
-            let mut hole = InsertionHole {
-                src: &*tmp,
-                dest: i_ptr.sub(1),
-            };
+            let mut hole = InsertionHole { src: &*tmp, dest: i_ptr.sub(1) };
             ptr::copy_nonoverlapping(hole.dest, i_ptr, 1);
             for j in (0..(i - 1)).rev() {
                 let j_ptr = arr_ptr.add(j);
@@ -200,19 +211,24 @@ where
     }
 }
 
+/// Shifts the first element of `v` right until `v` is sorted, given `v[1..]` is sorted.
+///
+/// # Safety
+/// `v.len() >= 2`.
 unsafe fn insert_head<T, F>(v: &mut [T], is_less: &F)
 where
     F: Fn(&T, &T) -> bool,
 {
     debug_assert!(v.len() >= 2);
+    // SAFETY: `v.len() >= 2` (caller contract), so indices 0 and 1 are in bounds, and the loop
+    // only touches `i` and `i - 1` for `i < v.len()`. The first element is moved out into `tmp`
+    // and `hole` always points at the one empty slot; its drop writes `tmp` back there on every
+    // exit, including a panic in `is_less`.
     unsafe {
         if is_less(v.get_unchecked(1), v.get_unchecked(0)) {
             let arr_ptr = v.as_mut_ptr();
             let tmp = mem::ManuallyDrop::new(ptr::read(arr_ptr));
-            let mut hole = InsertionHole {
-                src: &*tmp,
-                dest: arr_ptr.add(1),
-            };
+            let mut hole = InsertionHole { src: &*tmp, dest: arr_ptr.add(1) };
             ptr::copy_nonoverlapping(arr_ptr.add(1), arr_ptr.add(0), 1);
             for i in 2..v.len() {
                 if !is_less(v.get_unchecked(i), &*tmp) {
@@ -233,6 +249,7 @@ where
     let len = v.len();
     assert!(offset != 0 && offset <= len);
     for i in offset..len {
+        // SAFETY: `offset >= 1`, so `i >= 1` and `v[..=i]` has at least 2 elements.
         unsafe {
             insert_tail(&mut v[..=i], is_less);
         }
@@ -245,8 +262,11 @@ where
     F: Fn(&T, &T) -> bool,
 {
     let len = v.len();
-    assert!(offset != 0 && offset <= len && len >= 2);
+    // `offset < len` (not `<=`): with `offset == len` the first iteration would hand
+    // `insert_head` the 1-element slice `v[len - 1..]`.
+    assert!(offset != 0 && offset < len);
     for i in (0..offset).rev() {
+        // SAFETY: `i < offset < len`, so `v[i..len]` has at least 2 elements.
         unsafe {
             insert_head(&mut v[i..len], is_less);
         }
@@ -265,6 +285,8 @@ where
     let mut i = 1;
 
     for _ in 0..MAX_STEPS {
+        // SAFETY: `i` starts at 1 and only grows, and `i < len` is checked before each read,
+        // so `i` and `i - 1` are in bounds.
         unsafe {
             while i < len && !is_less(v.get_unchecked(i), v.get_unchecked(i - 1)) {
                 i += 1;
@@ -327,6 +349,7 @@ where
     let mut end_l = ptr::null_mut();
     let mut offsets_l = [MaybeUninit::<u8>::uninit(); BLOCK];
 
+    // SAFETY: one past the end of `v`, in the same allocation.
     let mut r = unsafe { l.add(v.len()) };
     let mut block_r = BLOCK;
     let mut start_r = ptr::null_mut();
@@ -363,6 +386,9 @@ where
             end_l = start_l;
             let mut elem = l;
             for i in 0..block_l {
+                // SAFETY: `block_l <= width(l, r)`, so `elem` stays inside the unprocessed
+                // window `l..r` of `v`. `end_l` advances at most once per iteration and
+                // `block_l <= BLOCK`, so it stays inside `offsets_l`.
                 unsafe {
                     *end_l = i as u8;
                     end_l = end_l.add(!is_less(&*elem, pivot) as usize);
@@ -376,6 +402,9 @@ where
             end_r = start_r;
             let mut elem = r;
             for i in 0..block_r {
+                // SAFETY: `block_r <= width(l, r)`, so `elem`, decremented before use, stays
+                // inside `l..r`. `end_r` advances at most once per iteration and
+                // `block_r <= BLOCK`, so it stays inside `offsets_r`.
                 unsafe {
                     elem = elem.sub(1);
                     *end_r = i as u8;
@@ -398,6 +427,13 @@ where
                 };
             }
 
+            // SAFETY: `count` is at most the number of offsets recorded on either side, so every
+            // `start_l`/`start_r` dereferenced is below `end_l`/`end_r`. Each recorded offset
+            // names an element of the left block (`l..l + block_l`) or the right block
+            // (`r - block_r..r`), and the blocks do not overlap. The cyclic swap moves each
+            // element exactly once: `tmp` holds the first left element until it is written to
+            // the last right slot and is then forgotten, so nothing is dropped twice. `is_less`
+            // is not called here, so the cycle cannot be interrupted by a panic.
             unsafe {
                 let tmp = ptr::read(left!());
                 ptr::copy_nonoverlapping(right!(), left!(), 1);
@@ -417,10 +453,12 @@ where
         }
 
         if start_l == end_l {
+            // SAFETY: the left block is fully processed and lies inside `l..r`.
             l = unsafe { l.add(block_l) };
         }
 
         if start_r == end_r {
+            // SAFETY: the right block is fully processed and lies inside `l..r`.
             r = unsafe { r.sub(block_r) };
         }
 
@@ -432,6 +470,10 @@ where
     if start_l < end_l {
         debug_assert_eq!(width(l, r), block_l);
         while start_l < end_l {
+            // SAFETY: `end_l` is decremented before use and stays `>= start_l`, so it reads a
+            // recorded offset `o < block_l`. The window `l..r` is the left block; offsets are
+            // visited from the highest down while `r` shrinks by one per step, so `l + o` and
+            // `r - 1` both stay inside `l..r` (`ptr::swap` allows them to be equal).
             unsafe {
                 end_l = end_l.sub(1);
                 ptr::swap(l.add(usize::from(*end_l)), r.sub(1));
@@ -442,6 +484,9 @@ where
     } else if start_r < end_r {
         debug_assert_eq!(width(l, r), block_r);
         while start_r < end_r {
+            // SAFETY: mirror of the loop above: `end_r` reads a recorded offset `o < block_r`,
+            // offsets are visited from the highest down while `l` grows by one per step, so `l`
+            // and `r - o - 1` both stay inside `l..r`.
             unsafe {
                 end_r = end_r.sub(1);
                 ptr::swap(l, r.sub(usize::from(*end_r) + 1));
@@ -463,16 +508,18 @@ where
         let (pivot, v) = v.split_at_mut(1);
         let pivot = &mut pivot[0];
 
+        // SAFETY: `pivot` is a valid element. The copy is never dropped (`ManuallyDrop`), and
+        // `_pivot_guard` writes it back into `pivot`'s slot when it goes out of scope, panic
+        // included; until then the slot is not accessed.
         let tmp = mem::ManuallyDrop::new(unsafe { ptr::read(pivot) });
-        let _pivot_guard = InsertionHole {
-            src: &*tmp,
-            dest: pivot,
-        };
+        let _pivot_guard = InsertionHole { src: &*tmp, dest: pivot };
         let pivot = &*tmp;
 
         let mut l = 0;
         let mut r = v.len();
 
+        // SAFETY: `l < r <= v.len()` is checked before each read, so `l` and `r - 1` are in
+        // bounds.
         unsafe {
             while l < r && is_less(v.get_unchecked(l), pivot) {
                 l += 1;
@@ -482,10 +529,7 @@ where
             }
         }
 
-        (
-            l + partition_in_blocks(&mut v[l..r], pivot, is_less),
-            l >= r,
-        )
+        (l + partition_in_blocks(&mut v[l..r], pivot, is_less), l >= r)
     };
 
     v.swap(0, mid);
@@ -500,11 +544,10 @@ where
     let (pivot, v) = v.split_at_mut(1);
     let pivot = &mut pivot[0];
 
+    // SAFETY: as in `partition`: the copy is never dropped, and `_pivot_guard` writes it back
+    // into `pivot`'s slot when it goes out of scope.
     let tmp = mem::ManuallyDrop::new(unsafe { ptr::read(pivot) });
-    let _pivot_guard = InsertionHole {
-        src: &*tmp,
-        dest: pivot,
-    };
+    let _pivot_guard = InsertionHole { src: &*tmp, dest: pivot };
     let pivot = &*tmp;
 
     let len = v.len();
@@ -515,6 +558,9 @@ where
     let mut l = 0;
     let mut r = len;
     loop {
+        // SAFETY: `l` is read only when `l < r <= len`. `r` is decremented only when `r > l`
+        // held, so it never underflows, and it is read only when `l < r` after the decrement,
+        // so `r < len`. The swap happens with `l < r`, both in bounds.
         unsafe {
             while l < r && !is_less(pivot, v.get_unchecked(l)) {
                 l += 1;
@@ -590,9 +636,11 @@ where
     let mut swaps = 0;
 
     if len >= 8 {
-        let mut sort2 = |a: &mut usize, b: &mut usize| unsafe {
-            if is_less(v.get_unchecked(*b), v.get_unchecked(*a)) {
-                ptr::swap(a, b);
+        let mut sort2 = |a: &mut usize, b: &mut usize| {
+            // SAFETY: `a` and `b` are `len / 4 * k` for `k` in 1..=3, or one of those +/- 1 when
+            // `len >= 50`; with `len >= 8` all of them are in `0..len`.
+            if unsafe { is_less(v.get_unchecked(*b), v.get_unchecked(*a)) } {
+                std::mem::swap(a, b);
                 swaps += 1;
             }
         };
@@ -625,12 +673,8 @@ where
     }
 }
 
-fn pdq_recurse<'a, T, F>(
-    mut v: &'a mut [T],
-    is_less: &F,
-    mut pred: Option<&'a mut T>,
-    mut limit: u32,
-) where
+fn pdq_recurse<'a, T, F>(mut v: &'a mut [T], is_less: &F, mut pred: Option<&'a mut T>, mut limit: u32)
+where
     T: Send,
     F: Fn(&T, &T) -> bool + Sync,
 {
@@ -662,18 +706,16 @@ fn pdq_recurse<'a, T, F>(
 
         let (pivot, likely_sorted) = choose_pivot(v, is_less);
 
-        if was_balanced && was_partitioned && likely_sorted {
-            if partial_insertion_sort(v, is_less) {
-                return;
-            }
+        if was_balanced && was_partitioned && likely_sorted && partial_insertion_sort(v, is_less) {
+            return;
         }
 
-        if let Some(&mut ref p) = pred {
-            if !is_less(p, &v[pivot]) {
-                let mid = partition_equal(v, pivot, is_less);
-                v = &mut v[mid..];
-                continue;
-            }
+        if let Some(&mut ref p) = pred
+            && !is_less(p, &v[pivot])
+        {
+            let mid = partition_equal(v, pivot, is_less);
+            v = &mut v[mid..];
+            continue;
         }
 
         let (mid, was_p) = partition(v, pivot, is_less);

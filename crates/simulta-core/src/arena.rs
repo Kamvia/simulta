@@ -24,6 +24,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::sync::Mutex as SyncMutex;
+use crate::sync::atomic::{AtomicUsize as SyncUsize, Ordering as SyncOrdering};
 use crate::sync::atomic::{AtomicUsize as GateCount, Ordering as GateOrdering, fence as gate_fence};
 use std::any::Any;
 use std::sync::atomic::{AtomicPtr, AtomicU32};
@@ -53,11 +55,8 @@ pub(crate) struct ArenaShared {
     limit: usize,
     gate: Gate,
     members: Box<[AtomicUsize]>,
-    /// Overflow jobs, sharded by isolation region so regions do not contend on one lock.
-    overflow: [CachePadded<OverflowShard>; OVERFLOW_SHARDS],
-    /// Jobs across all overflow shards, readable without a lock (Dekker side of the hand-off).
-    /// Only changed while holding the lock of the shard concerned.
-    pending: AtomicUsize,
+    /// Jobs refused while the arena was full, sharded by isolation region.
+    overflow: Overflow<JobRef>,
     entries: AtomicU64,
     rejections: AtomicU64,
     waiters: Mutex<Vec<usize>>,
@@ -83,18 +82,125 @@ pub(crate) struct ArenaShared {
     slot: u32,
 }
 
-/// Number of overflow shards per arena; a region's jobs all go to one shard.
+/// Number of overflow shards per arena; a region's jobs all go to one shard. The loom model
+/// uses two, enough to put two regions in different shards while keeping the state space
+/// small (`drain` locks every shard).
+#[cfg(not(loom))]
 const OVERFLOW_SHARDS: usize = 8;
-
-#[derive(Default)]
-struct OverflowShard {
-    jobs: Mutex<VecDeque<JobRef>>,
-    /// Length of `jobs`, readable without the lock.
-    len: AtomicUsize,
-}
+#[cfg(loom)]
+const OVERFLOW_SHARDS: usize = 2;
 
 fn shard_of(tag: u64) -> usize {
     ((tag >> ARENA_BITS) & REGION_ID_MASK) as usize % OVERFLOW_SHARDS
+}
+
+/// Items with a region tag, implemented by `JobRef` (and by plain tags in the loom model).
+pub(crate) trait Tagged {
+    fn region(&self) -> u64;
+}
+
+impl Tagged for JobRef {
+    fn region(&self) -> u64 {
+        self.tag()
+    }
+}
+
+struct OverflowShard<T> {
+    items: SyncMutex<VecDeque<T>>,
+    /// Length of `items`, readable without the lock.
+    len: SyncUsize,
+}
+
+/// Overflow queue of an arena, sharded by isolation region so the work search of one region
+/// does not contend with the others.
+///
+/// `pending` (the total) and each shard's `len` change only while that shard's lock is held,
+/// so the total never underflows. `push` publishes both with `SeqCst` before the caller
+/// checks the gate: the rejecting side of the Dekker hand-off with `Gate::release`, which is
+/// model-checked with loom against this type in `loom_tests`.
+pub(crate) struct Overflow<T> {
+    shards: [CachePadded<OverflowShard<T>>; OVERFLOW_SHARDS],
+    pending: SyncUsize,
+}
+
+impl<T: Tagged> Overflow<T> {
+    pub(crate) fn new() -> Self {
+        Overflow {
+            shards: std::array::from_fn(|_| {
+                CachePadded::new(OverflowShard { items: SyncMutex::new(VecDeque::new()), len: SyncUsize::new(0) })
+            }),
+            pending: SyncUsize::new(0),
+        }
+    }
+
+    fn lock(shard: &OverflowShard<T>) -> crate::sync::MutexGuard<'_, VecDeque<T>> {
+        shard.items.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn push(&self, item: T) {
+        let shard = &self.shards[shard_of(item.region())];
+        let mut items = Self::lock(shard);
+        items.push_back(item);
+        shard.len.store(items.len(), SyncOrdering::SeqCst);
+        self.pending.fetch_add(1, SyncOrdering::SeqCst);
+    }
+
+    /// True if any shard holds an item (`SeqCst`: the leaving side of the hand-off).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.load(SyncOrdering::SeqCst) == 0
+    }
+
+    /// Approximate total, for metrics.
+    pub(crate) fn len_relaxed(&self) -> usize {
+        self.pending.load(SyncOrdering::Relaxed)
+    }
+
+    /// Takes the oldest item of region `tag`. Only the region's shard is locked, and it is
+    /// skipped without locking when empty.
+    pub(crate) fn take(&self, tag: u64) -> Option<T> {
+        if self.is_empty() {
+            return None;
+        }
+        let shard = &self.shards[shard_of(tag)];
+        if shard.len.load(SyncOrdering::SeqCst) == 0 {
+            return None;
+        }
+        let mut items = Self::lock(shard);
+        // Regions sharing a shard are rare, so the region's oldest item is almost always first.
+        let item = if items.front().is_some_and(|item| item.region() == tag) {
+            items.pop_front()
+        } else {
+            let position = items.iter().position(|item| item.region() == tag)?;
+            items.remove(position)
+        };
+        shard.len.store(items.len(), SyncOrdering::SeqCst);
+        self.pending.fetch_sub(1, SyncOrdering::SeqCst);
+        item
+    }
+
+    /// True if an item of region `tag` is queued.
+    pub(crate) fn contains(&self, tag: u64) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let shard = &self.shards[shard_of(tag)];
+        shard.len.load(SyncOrdering::SeqCst) != 0 && Self::lock(shard).iter().any(|item| item.region() == tag)
+    }
+
+    /// Removes every queued item, oldest first within each shard.
+    pub(crate) fn drain(&self) -> Vec<T> {
+        let mut drained = Vec::new();
+        for shard in &self.shards {
+            let mut items = Self::lock(shard);
+            let n = items.len();
+            if n != 0 {
+                shard.len.store(0, SyncOrdering::SeqCst);
+                self.pending.fetch_sub(n, SyncOrdering::SeqCst);
+                drained.extend(items.drain(..));
+            }
+        }
+        drained
+    }
 }
 
 impl Drop for ArenaShared {
@@ -334,29 +440,13 @@ impl ArenaShared {
         }
     }
 
-    /// Queues a refused job in the overflow shard of its region. The shard length and `pending`
-    /// are published (`SeqCst`) before the caller checks the gate: the Dekker side of the
-    /// hand-off with `leave`.
+    /// Queues a refused job; published before the caller checks the gate (see [`Overflow`]).
     fn push_overflow(&self, job: JobRef) {
-        let shard = &self.overflow[shard_of(job.tag())];
-        let mut jobs = shard.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        jobs.push_back(job);
-        shard.len.store(jobs.len(), Ordering::SeqCst);
-        self.pending.fetch_add(1, Ordering::SeqCst);
+        self.overflow.push(job);
     }
 
     fn rehome_overflow(&self) {
-        let mut jobs: Vec<JobRef> = Vec::new();
-        for shard in &self.overflow {
-            let mut queued = shard.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            let n = queued.len();
-            if n != 0 {
-                shard.len.store(0, Ordering::SeqCst);
-                self.pending.fetch_sub(n, Ordering::SeqCst);
-                jobs.extend(queued.drain(..));
-            }
-        }
-        for job in jobs {
+        for job in self.overflow.drain() {
             self.registry.inject(job, Priority::Normal, None);
         }
     }
@@ -366,7 +456,7 @@ impl ArenaShared {
     }
 
     pub(crate) fn has_overflow(&self) -> bool {
-        self.pending.load(Ordering::SeqCst) != 0
+        !self.overflow.is_empty()
     }
 
     pub(crate) fn budget(&self) -> &MemoryBudget {
@@ -392,43 +482,18 @@ impl ArenaShared {
 
     /// Work known to be waiting for a worker: overflow plus jobs not started yet.
     fn waiting(&self) -> usize {
-        self.pending.load(Ordering::Relaxed) + self.queued.load(Ordering::Relaxed)
+        self.overflow.len_relaxed() + self.queued.load(Ordering::Relaxed)
     }
 
     /// Takes the oldest overflow job of region `tag`. Jobs of other regions of this arena stay
     /// queued for the worker waiting in that region, or for the pool once a permit frees up.
-    ///
-    /// Only the region's shard is locked, and it is skipped without locking when empty, so a
-    /// saturated arena does not serialize the work search of all its regions on one lock.
     pub(crate) fn take_overflow_for(&self, tag: u64) -> Option<JobRef> {
-        if !self.has_overflow() {
-            return None;
-        }
-        let shard = &self.overflow[shard_of(tag)];
-        if shard.len.load(Ordering::SeqCst) == 0 {
-            return None;
-        }
-        let mut jobs = shard.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        // Regions sharing a shard are rare, so the region's oldest job is almost always first.
-        let job = if jobs.front().is_some_and(|job| job.tag() == tag) {
-            jobs.pop_front()
-        } else {
-            let position = jobs.iter().position(|job| job.tag() == tag)?;
-            jobs.remove(position)
-        };
-        shard.len.store(jobs.len(), Ordering::SeqCst);
-        self.pending.fetch_sub(1, Ordering::SeqCst);
-        job
+        self.overflow.take(tag)
     }
 
     /// True if an overflow job of region `tag` is queued.
     pub(crate) fn has_overflow_for(&self, tag: u64) -> bool {
-        if !self.has_overflow() {
-            return false;
-        }
-        let shard = &self.overflow[shard_of(tag)];
-        shard.len.load(Ordering::SeqCst) != 0
-            && shard.jobs.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|job| job.tag() == tag)
+        self.overflow.contains(tag)
     }
 
     fn wake_members(&self) {
@@ -876,8 +941,7 @@ impl Arena {
             limit,
             gate: Gate::new(limit),
             members: (0..limit).map(|_| AtomicUsize::new(NO_MEMBER)).collect(),
-            overflow: Default::default(),
-            pending: AtomicUsize::new(0),
+            overflow: Overflow::new(),
             entries: AtomicU64::new(0),
             rejections: AtomicU64::new(0),
             waiters: Mutex::new(Vec::new()),
@@ -1357,50 +1421,139 @@ mod loom_tests {
 
     use super::Gate;
 
-    /// Overflow queue modelled with relaxed operations only: the protocol must not depend on
-    /// the queue's own ordering guarantees.
-    struct Model {
-        gate: Gate,
-        overflow: AtomicUsize,
-        rehomed: AtomicUsize,
-    }
+    use super::{ARENA_BITS, Overflow, Tagged};
 
-    impl Model {
-        fn rehome(&self) {
-            let taken = self.overflow.swap(0, Ordering::Relaxed);
-            self.rehomed.fetch_add(taken, Ordering::Relaxed);
+    /// A job in the model is just its region tag.
+    struct Job(u64);
+
+    impl Tagged for Job {
+        fn region(&self) -> u64 {
+            self.0
         }
     }
 
+    fn region(id: u64) -> u64 {
+        1 | (id << ARENA_BITS)
+    }
+
+    struct Model {
+        gate: Gate,
+        overflow: Overflow<Job>,
+        rehomed: AtomicUsize,
+        taken: AtomicUsize,
+    }
+
+    impl Model {
+        fn new() -> Arc<Self> {
+            Arc::new(Model {
+                gate: Gate::new(1),
+                overflow: Overflow::new(),
+                rehomed: AtomicUsize::new(0),
+                taken: AtomicUsize::new(0),
+            })
+        }
+
+        fn rehome(&self) {
+            let n = self.overflow.drain().len();
+            self.rehomed.fetch_add(n, Ordering::Relaxed);
+        }
+
+        /// `ArenaShared::leave`.
+        fn leave(&self) {
+            self.gate.release();
+            if !self.overflow.is_empty() {
+                self.rehome();
+            }
+        }
+
+        /// `ArenaShared::reject` while no permit is free.
+        fn reject(&self, job: Job) {
+            self.overflow.push(job);
+            if self.gate.has_capacity() {
+                self.rehome();
+            }
+        }
+
+        fn assert_settled(&self, jobs: usize) {
+            assert!(self.overflow.is_empty(), "job stranded in overflow");
+            assert!(self.overflow.drain().is_empty());
+            let handled = self.rehomed.load(Ordering::Relaxed) + self.taken.load(Ordering::Relaxed);
+            assert_eq!(handled, jobs, "every job handed on exactly once");
+        }
+    }
+
+    /// The last member leaves while a job is rejected: the job is re-homed, never stranded.
     #[test]
     fn rejected_job_is_never_stranded() {
         loom::model(|| {
-            let model =
-                Arc::new(Model { gate: Gate::new(1), overflow: AtomicUsize::new(0), rehomed: AtomicUsize::new(0) });
+            let model = Model::new();
             assert!(model.gate.try_acquire());
-
             let member = {
                 let model = Arc::clone(&model);
-                loom::thread::spawn(move || {
-                    model.gate.release();
-                    if model.overflow.load(Ordering::Relaxed) > 0 {
-                        model.rehome();
-                    }
-                })
+                loom::thread::spawn(move || model.leave())
             };
             let rejector = {
                 let model = Arc::clone(&model);
-                loom::thread::spawn(move || {
-                    model.overflow.fetch_add(1, Ordering::Relaxed);
-                    if model.gate.has_capacity() {
-                        model.rehome();
-                    }
-                })
+                loom::thread::spawn(move || model.reject(Job(region(0))))
             };
             member.join().unwrap();
             rejector.join().unwrap();
-            assert_eq!(model.overflow.load(Ordering::Relaxed), 0, "job stranded in overflow");
-            assert_eq!(model.rehomed.load(Ordering::Relaxed), 1);
+            model.assert_settled(1);
+        });
+    }
+
+    /// Two jobs of regions in different shards rejected while the last member leaves. Three
+    /// threads with lock-heavy steps are too many interleavings to explore exhaustively, so the
+    /// search is bounded to 5 preemptions per execution (loom's recommended practice).
+    #[test]
+    fn rejections_on_two_shards_are_never_stranded() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(5);
+        builder.check(|| {
+            let model = Model::new();
+            assert!(model.gate.try_acquire());
+            let threads: Vec<_> = [None, Some(0), Some(1)]
+                .into_iter()
+                .map(|job| {
+                    let model = Arc::clone(&model);
+                    loom::thread::spawn(move || match job {
+                        None => model.leave(),
+                        Some(id) => model.reject(Job(region(id))),
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            model.assert_settled(2);
+        });
+    }
+
+    /// A member searching its region takes the job while another member leaves: the job is
+    /// taken or re-homed exactly once, and the total never underflows.
+    #[test]
+    fn take_and_rehome_hand_each_job_on_once() {
+        loom::model(|| {
+            let model = Model::new();
+            assert!(model.gate.try_acquire());
+            let tag = region(3);
+            let searcher = {
+                let model = Arc::clone(&model);
+                loom::thread::spawn(move || {
+                    if model.overflow.take(tag).is_some() {
+                        model.taken.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            };
+            let member = {
+                let model = Arc::clone(&model);
+                loom::thread::spawn(move || model.leave())
+            };
+            model.reject(Job(tag));
+            searcher.join().unwrap();
+            member.join().unwrap();
+            assert!(model.overflow.len_relaxed() <= 1, "pending underflowed");
+            model.assert_settled(1);
         });
     }
 
