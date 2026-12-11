@@ -333,7 +333,8 @@ simulta::batch(100, |range| {
 ```
 
 On the reference machine a 1,000-element sum takes 0.64 µs through `par_batch_map_reduce`,
-versus 19.9 µs with rayon's `par_iter`.
+versus 2.04 µs through simulta's own `par_iter` and 19.9 µs with rayon's `par_iter`. Rayon has
+no fixed-chunk batch API, so the like-for-like comparison is `par_iter` against `par_iter`.
 
 ### Reproducible floating-point reductions
 
@@ -864,7 +865,7 @@ against the arena's budget, and a kernel that would exceed it returns `MemoryErr
   avoiding a futex round trip for short operations.
 - **Isolation and arenas** are tags on jobs. A waiting worker inside a tagged region only
   accepts jobs with the same tag; arena tags also carry a concurrency permit. Isolation regions
-  inside an arena keep the arena's address in the tag and add a region id in the high bits.
+  inside an arena keep the arena's slot in the tag and add a region id in the high bits.
 
 ## Benchmarks
 
@@ -875,7 +876,6 @@ items are in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Workload | simulta | rayon | Ratio |
 |---|---:|---:|---:|
-| sum 1k elements, `par_batch_map_reduce` | 0.64 µs | 19.88 µs | 31x faster |
 | sum 1k elements, `par_iter` | 2.04 µs | 19.88 µs | 9.7x faster |
 | sum 10k elements, `par_iter` | 4.10 µs | 20.95 µs | 5.1x faster |
 | map + sum 10k elements | 4.75 µs | 23.18 µs | 4.9x faster |
@@ -890,6 +890,9 @@ items are in [BENCHMARKS.md](BENCHMARKS.md).
 | map + sum, 1M elements | 210.8 µs | 205.0 µs | equal (3% slower) |
 | map + sum, 10M elements | 2.05 ms | 1.90 ms | 8% slower (noise; was 6% faster before) |
 | `try_for_each`, 1M elements | 378 µs | 403 µs | equal (noise) |
+
+`par_batch_map_reduce` has no rayon counterpart, so it is left out of this table; its
+1k-element sum (0.64 µs) is covered above and in [BENCHMARKS.md](BENCHMARKS.md).
 
 Arrow kernels on the same VM:
 

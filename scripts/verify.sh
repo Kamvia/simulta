@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # File: simulta/scripts/verify.sh
 # Local verification (no CI). Usage: scripts/verify.sh [quick|full]
-#   quick: fmt, clippy, tests; rayon-core compat suite
+#   quick: fmt, clippy, tests, MSRV build; rayon-core compat suite
 #   full:  quick + rayon's full test suite on the compat core + repeated test runs + Miri +
 #          loom + fuzzing (needs a nightly toolchain with the miri component and cargo-fuzz)
 set -euo pipefail
@@ -23,6 +23,17 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 step "tests"
 cargo test --workspace --quiet
+
+# MSRV: the declared rust-version must actually compile (core workspace and compat core).
+MSRV="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+if rustup toolchain list | grep -q "^${MSRV}-"; then
+    step "msrv ${MSRV}"
+    cargo "+${MSRV}" check --workspace --all-targets --quiet
+    (cd compat && cargo "+${MSRV}" check -p rayon-core --all-targets --quiet)
+else
+    printf '\nmsrv %s toolchain missing: rustup toolchain install %s --profile minimal\n' "$MSRV" "$MSRV" >&2
+    exit 1
+fi
 
 # compat/: upstream rayon unchanged on a rayon-core implemented with simulta-core. Only the
 # rayon-core crate is ours, so only it is formatted and linted; the vendored rayon must stay

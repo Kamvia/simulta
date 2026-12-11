@@ -26,7 +26,10 @@ use std::time::{Duration, Instant};
 
 use crate::sync::atomic::{AtomicUsize as GateCount, Ordering as GateOrdering, fence as gate_fence};
 use std::any::Any;
+use std::sync::atomic::{AtomicPtr, AtomicU32};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+
+use crossbeam_utils::CachePadded;
 
 use crate::budget::MemoryBudget;
 use crate::cancel::{CancelReason, CancelToken};
@@ -38,8 +41,9 @@ use crate::job::{HeapJob, JobRef};
 use crate::latch::FnProbe;
 use crate::registry::{Priority, Registry, WorkerThread};
 
-/// Shared arena state. Its address (always 8-aligned) with the low bit set is the region tag
-/// attached to arena jobs; isolation tags are even, so the two never collide.
+/// Shared arena state. Its region tag (attached to arena jobs) names its slot in the
+/// process-wide arena table, with the low bit set; isolation tags are even, so the two never
+/// collide. See [`ARENA_BITS`] for the layout.
 ///
 /// Jobs that reach a worker outside the arena while it is full go to the arena's overflow
 /// queue, and the workers currently inside the arena (tracked in `members`) are woken so
@@ -49,8 +53,10 @@ pub(crate) struct ArenaShared {
     limit: usize,
     gate: Gate,
     members: Box<[AtomicUsize]>,
-    overflow: Mutex<VecDeque<JobRef>>,
-    /// Length of `overflow`, readable without the lock (Dekker side of the hand-off).
+    /// Overflow jobs, sharded by isolation region so regions do not contend on one lock.
+    overflow: [CachePadded<OverflowShard>; OVERFLOW_SHARDS],
+    /// Jobs across all overflow shards, readable without a lock (Dekker side of the hand-off).
+    /// Only changed while holding the lock of the shard concerned.
     pending: AtomicUsize,
     entries: AtomicU64,
     rejections: AtomicU64,
@@ -73,6 +79,22 @@ pub(crate) struct ArenaShared {
     extension: Option<Arc<dyn Any + Send + Sync>>,
     /// The `Arc` this state lives in, for [`ArenaHandle::downgrade`].
     this: Weak<ArenaShared>,
+    /// Index of this arena in the process-wide arena table.
+    slot: u32,
+}
+
+/// Number of overflow shards per arena; a region's jobs all go to one shard.
+const OVERFLOW_SHARDS: usize = 8;
+
+#[derive(Default)]
+struct OverflowShard {
+    jobs: Mutex<VecDeque<JobRef>>,
+    /// Length of `jobs`, readable without the lock.
+    len: AtomicUsize,
+}
+
+fn shard_of(tag: u64) -> usize {
+    ((tag >> ARENA_BITS) & REGION_ID_MASK) as usize % OVERFLOW_SHARDS
 }
 
 impl Drop for ArenaShared {
@@ -80,6 +102,7 @@ impl Drop for ArenaShared {
         if let Some(policy) = &self.registry.arena_policy {
             policy.arena_retired(&ArenaHandle(self));
         }
+        ARENA_TABLE.release(self.slot);
     }
 }
 
@@ -292,11 +315,7 @@ impl ArenaShared {
             // and the last one to leave re-homes what is left. Re-homing now would only
             // bounce the job back to a worker that is refused again.
             self.rejections.fetch_add(1, Ordering::Relaxed);
-            {
-                let mut queue = self.overflow.lock().unwrap_or_else(PoisonError::into_inner);
-                queue.push_back(job);
-                self.pending.store(queue.len(), Ordering::SeqCst);
-            }
+            self.push_overflow(job);
             self.wake_members();
             // Pairs with `leave`: if the last member left meanwhile, re-home.
             if self.gate.active() == 0 {
@@ -305,11 +324,7 @@ impl ArenaShared {
             return;
         }
         self.rejections.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut queue = self.overflow.lock().unwrap_or_else(PoisonError::into_inner);
-            queue.push_back(job);
-            self.pending.store(queue.len(), Ordering::SeqCst);
-        }
+        self.push_overflow(job);
         self.wake_members();
         // If the last member left meanwhile, nobody would look at the overflow queue: hand it
         // back to the pool, where any worker can now enter. Pairs with the check in `leave`
@@ -319,12 +334,28 @@ impl ArenaShared {
         }
     }
 
+    /// Queues a refused job in the overflow shard of its region. The shard length and `pending`
+    /// are published (`SeqCst`) before the caller checks the gate: the Dekker side of the
+    /// hand-off with `leave`.
+    fn push_overflow(&self, job: JobRef) {
+        let shard = &self.overflow[shard_of(job.tag())];
+        let mut jobs = shard.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.push_back(job);
+        shard.len.store(jobs.len(), Ordering::SeqCst);
+        self.pending.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn rehome_overflow(&self) {
-        let jobs: Vec<JobRef> = {
-            let mut queue = self.overflow.lock().unwrap_or_else(PoisonError::into_inner);
-            self.pending.store(0, Ordering::SeqCst);
-            queue.drain(..).collect()
-        };
+        let mut jobs: Vec<JobRef> = Vec::new();
+        for shard in &self.overflow {
+            let mut queued = shard.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            let n = queued.len();
+            if n != 0 {
+                shard.len.store(0, Ordering::SeqCst);
+                self.pending.fetch_sub(n, Ordering::SeqCst);
+                jobs.extend(queued.drain(..));
+            }
+        }
         for job in jobs {
             self.registry.inject(job, Priority::Normal, None);
         }
@@ -366,21 +397,38 @@ impl ArenaShared {
 
     /// Takes the oldest overflow job of region `tag`. Jobs of other regions of this arena stay
     /// queued for the worker waiting in that region, or for the pool once a permit frees up.
+    ///
+    /// Only the region's shard is locked, and it is skipped without locking when empty, so a
+    /// saturated arena does not serialize the work search of all its regions on one lock.
     pub(crate) fn take_overflow_for(&self, tag: u64) -> Option<JobRef> {
         if !self.has_overflow() {
             return None;
         }
-        let mut queue = self.overflow.lock().unwrap_or_else(PoisonError::into_inner);
-        let position = queue.iter().position(|job| job.tag() == tag)?;
-        let job = queue.remove(position);
-        self.pending.store(queue.len(), Ordering::SeqCst);
+        let shard = &self.overflow[shard_of(tag)];
+        if shard.len.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut jobs = shard.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        // Regions sharing a shard are rare, so the region's oldest job is almost always first.
+        let job = if jobs.front().is_some_and(|job| job.tag() == tag) {
+            jobs.pop_front()
+        } else {
+            let position = jobs.iter().position(|job| job.tag() == tag)?;
+            jobs.remove(position)
+        };
+        shard.len.store(jobs.len(), Ordering::SeqCst);
+        self.pending.fetch_sub(1, Ordering::SeqCst);
         job
     }
 
     /// True if an overflow job of region `tag` is queued.
     pub(crate) fn has_overflow_for(&self, tag: u64) -> bool {
-        self.has_overflow()
-            && self.overflow.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|job| job.tag() == tag)
+        if !self.has_overflow() {
+            return false;
+        }
+        let shard = &self.overflow[shard_of(tag)];
+        shard.len.load(Ordering::SeqCst) != 0
+            && shard.jobs.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|job| job.tag() == tag)
     }
 
     fn wake_members(&self) {
@@ -392,7 +440,7 @@ impl ArenaShared {
         }
     }
 
-    /// New isolation region nested in this arena: same arena address, fresh region id in the
+    /// New isolation region nested in this arena: same arena bits, fresh region id in the
     /// high bits. Ids wrap after 65535 regions; a clash needs that many regions created while
     /// an older one with the same id is still waiting.
     pub(crate) fn sub_region(&self, base: u64) -> u64 {
@@ -402,15 +450,122 @@ impl ArenaShared {
                 break id;
             }
         };
-        (base & ADDRESS_MASK) | (id << ADDRESS_BITS)
+        (base & ARENA_MASK) | (id << ARENA_BITS)
     }
 }
 
-/// Bits of an arena tag holding the `ArenaShared` address (user-space pointers on supported
-/// 64-bit targets fit in 48 bits); the bits above hold the isolation region id inside it.
-const ADDRESS_BITS: u32 = 48;
-const ADDRESS_MASK: u64 = (1 << ADDRESS_BITS) - 1;
-const REGION_ID_MASK: u64 = (1 << (64 - ADDRESS_BITS)) - 1;
+/// Bits of an arena tag naming the arena, independent of where it sits in memory:
+///
+/// | bits    | content                                             |
+/// |---------|-----------------------------------------------------|
+/// | 0       | always 1 (arena tag; isolation tags are even)       |
+/// | 1..=31  | slot index in the process-wide arena table          |
+/// | 32..=47 | slot generation, bumped each time the slot is freed |
+///
+/// The bits above hold the isolation region id inside the arena.
+const ARENA_BITS: u32 = 48;
+const ARENA_MASK: u64 = (1 << ARENA_BITS) - 1;
+const REGION_ID_MASK: u64 = (1 << (64 - ARENA_BITS)) - 1;
+const SLOT_BITS: u32 = 31;
+const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
+const GENERATION_SHIFT: u32 = 1 + SLOT_BITS;
+const GENERATION_MASK: u32 = (1 << (ARENA_BITS - GENERATION_SHIFT)) - 1;
+/// Segment `k` of the table holds `2^k` slots, so 31 segments hold `2^31 - 1` slots.
+const TABLE_SEGMENTS: usize = SLOT_BITS as usize;
+
+struct TableSlot {
+    arena: AtomicPtr<ArenaShared>,
+    generation: AtomicU32,
+}
+
+/// Process-wide table of live arenas, indexed by the slot bits of a tag.
+///
+/// Slots are claimed and freed under a lock (arena creation and drop only); lookups are two
+/// atomic loads and never lock. Segments are allocated on demand and never freed, so a slot's
+/// address is stable for the life of the process.
+struct ArenaTable {
+    segments: [OnceLock<Box<[TableSlot]>>; TABLE_SEGMENTS],
+    alloc: Mutex<SlotAlloc>,
+}
+
+struct SlotAlloc {
+    free: Vec<u32>,
+    next: u32,
+}
+
+static ARENA_TABLE: ArenaTable = ArenaTable {
+    segments: [const { OnceLock::new() }; TABLE_SEGMENTS],
+    alloc: Mutex::new(SlotAlloc { free: Vec::new(), next: 0 }),
+};
+
+/// Segment and offset of slot `index`.
+fn locate(index: u32) -> (usize, usize) {
+    let n = u64::from(index) + 1;
+    let segment = 63 - n.leading_zeros();
+    (segment as usize, (n - (1 << segment)) as usize)
+}
+
+impl ArenaTable {
+    /// Claims a free slot.
+    ///
+    /// # Panics
+    /// If `2^31 - 1` arenas are alive at once.
+    fn acquire(&self) -> u32 {
+        let mut alloc = self.alloc.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = match alloc.free.pop() {
+            Some(index) => index,
+            None => {
+                let index = alloc.next;
+                assert!(u64::from(index) < SLOT_MASK, "more than 2^31 - 1 arenas alive at once");
+                alloc.next += 1;
+                index
+            }
+        };
+        let (segment, _) = locate(index);
+        self.segments[segment].get_or_init(|| {
+            (0..1usize << segment)
+                .map(|_| TableSlot { arena: AtomicPtr::new(std::ptr::null_mut()), generation: AtomicU32::new(0) })
+                .collect()
+        });
+        index
+    }
+
+    fn slot(&self, index: u32) -> Option<&TableSlot> {
+        let (segment, offset) = locate(index);
+        self.segments.get(segment)?.get()?.get(offset)
+    }
+
+    /// Publishes `arena` in its claimed slot and returns its tag.
+    fn publish(&self, index: u32, arena: *const ArenaShared) -> u64 {
+        let slot = self.slot(index).expect("slot claimed by acquire");
+        slot.arena.store(arena.cast_mut(), Ordering::Release);
+        let generation = u64::from(slot.generation.load(Ordering::Relaxed) & GENERATION_MASK);
+        1 | (u64::from(index) << 1) | (generation << GENERATION_SHIFT)
+    }
+
+    /// Frees a slot; tags issued for it stop resolving.
+    fn release(&self, index: u32) {
+        if let Some(slot) = self.slot(index) {
+            slot.arena.store(std::ptr::null_mut(), Ordering::Release);
+            slot.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        self.alloc.lock().unwrap_or_else(PoisonError::into_inner).free.push(index);
+    }
+
+    /// The arena a tag names, or `None` for even tags and for tags whose slot has been freed
+    /// (a stale tag is a bug in the caller; this check keeps it from being dereferenced).
+    fn get(&self, tag: u64) -> Option<*const ArenaShared> {
+        if tag & 1 == 0 {
+            return None;
+        }
+        let index = ((tag >> 1) & SLOT_MASK) as u32;
+        let slot = self.slot(index)?;
+        let ptr = slot.arena.load(Ordering::Acquire);
+        let generation = u64::from(slot.generation.load(Ordering::Relaxed) & GENERATION_MASK);
+        let expected = (tag >> GENERATION_SHIFT) & u64::from(GENERATION_MASK);
+        (!ptr.is_null() && generation == expected).then_some(ptr.cast_const())
+    }
+}
 
 /// Live arenas of one pool, for snapshots and metrics.
 ///
@@ -601,7 +756,7 @@ pub fn current_arena_extension<T: Any + Send + Sync>() -> Option<Arc<T>> {
 
 /// True if both tags are regions of the same arena.
 pub(crate) fn same_arena(a: u64, b: u64) -> bool {
-    a & 1 == 1 && b & 1 == 1 && a & ADDRESS_MASK == b & ADDRESS_MASK
+    a & 1 == 1 && b & 1 == 1 && a & ARENA_MASK == b & ARENA_MASK
 }
 
 /// Strong reference to an arena taken by a worker while it executes or rejects an arena job.
@@ -616,8 +771,8 @@ impl ArenaRef {
     /// the tag has not completed).
     pub(crate) unsafe fn retain(tag: u64) -> Option<ArenaRef> {
         let ptr = tag_ptr(tag)?;
-        // SAFETY: `ptr` carries the provenance of `Arc::as_ptr` of a live `Arc<ArenaShared>`
-        // (exposed in `Arena::new`), so it may adjust the count and, eventually, free it.
+        // SAFETY: `ptr` is `Arc::as_ptr` of a live `Arc<ArenaShared>` (stored in the arena
+        // table by `Arena::new`), so it may adjust the count and, eventually, free it.
         unsafe { Arc::increment_strong_count(ptr) };
         Some(ArenaRef(ptr))
     }
@@ -639,15 +794,15 @@ impl Drop for ArenaRef {
     }
 }
 
-/// Region tag of an arena: the address of its `ArenaShared` (exposed from `Arc::as_ptr`, so
-/// the pointer rebuilt from it may manage the allocation) with the low bit set. Isolation
-/// regions nested in the arena add a region id above `ADDRESS_BITS`.
+/// Region tag of an arena: its slot in the arena table (which holds `Arc::as_ptr`, so the
+/// pointer read back may manage the allocation). Isolation regions nested in the arena add a
+/// region id above `ARENA_BITS`.
 fn tag_of(shared: &Arc<ArenaShared>) -> u64 {
-    (Arc::as_ptr(shared).expose_provenance() as u64) | 1
+    ARENA_TABLE.publish(shared.slot, Arc::as_ptr(shared))
 }
 
 fn tag_ptr(tag: u64) -> Option<*const ArenaShared> {
-    (tag & 1 == 1).then(|| std::ptr::with_exposed_provenance::<ArenaShared>((tag & ADDRESS_MASK & !1) as usize))
+    ARENA_TABLE.get(tag)
 }
 
 /// Resolves an arena tag.
@@ -716,11 +871,12 @@ impl Arena {
             budget.cancel_on_refusal(cancel.clone());
         }
         let limit = max_concurrency.clamp(1, registry.num_threads().max(1));
+        let slot = ARENA_TABLE.acquire();
         let shared = Arc::new_cyclic(|this| ArenaShared {
             limit,
             gate: Gate::new(limit),
             members: (0..limit).map(|_| AtomicUsize::new(NO_MEMBER)).collect(),
-            overflow: Mutex::new(VecDeque::new()),
+            overflow: Default::default(),
             pending: AtomicUsize::new(0),
             entries: AtomicU64::new(0),
             rejections: AtomicU64::new(0),
@@ -740,10 +896,10 @@ impl Arena {
             spill,
             extension,
             this: this.clone(),
+            slot,
         });
-        shared.registry.shares.register(Arc::clone(&shared));
         let tag = tag_of(&shared);
-        assert!(tag >> ADDRESS_BITS == 0, "arena allocated above the 48-bit address range");
+        shared.registry.shares.register(Arc::clone(&shared));
         Arena { shared, tag, priority }
     }
 
@@ -1271,5 +1427,58 @@ mod loom_tests {
             }
             assert_eq!(gate.active(), 0);
         });
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod table_tests {
+    use super::*;
+
+    #[test]
+    fn locate_covers_every_slot_once() {
+        let mut expected = (0usize, 0usize);
+        for index in 0..10_000u32 {
+            assert_eq!(locate(index), expected, "slot {index}");
+            expected.1 += 1;
+            if expected.1 == 1 << expected.0 {
+                expected = (expected.0 + 1, 0);
+            }
+        }
+        assert_eq!(locate((SLOT_MASK - 1) as u32).0, TABLE_SEGMENTS - 1);
+    }
+
+    #[test]
+    fn freed_slot_stops_resolving_and_reuse_gets_new_generation() {
+        let table = ArenaTable {
+            segments: [const { OnceLock::new() }; TABLE_SEGMENTS],
+            alloc: Mutex::new(SlotAlloc { free: Vec::new(), next: 0 }),
+        };
+        let first = std::ptr::dangling::<ArenaShared>();
+        let index = table.acquire();
+        let tag = table.publish(index, first);
+        assert_eq!(tag & 1, 1);
+        assert_eq!(tag >> ARENA_BITS, 0);
+        assert_eq!(table.get(tag), Some(first));
+        assert_eq!(table.get(tag & !1), None);
+
+        table.release(index);
+        assert_eq!(table.get(tag), None);
+
+        let reused = table.acquire();
+        assert_eq!(reused, index);
+        let second = table.publish(reused, first);
+        assert_ne!(second, tag);
+        assert_eq!(table.get(tag), None, "stale generation must not resolve");
+        assert_eq!(table.get(second), Some(first));
+        // Region ids above ARENA_BITS do not affect resolution.
+        assert_eq!(table.get(second | (7 << ARENA_BITS)), Some(first));
+    }
+
+    #[test]
+    fn regions_spread_over_shards() {
+        let base = 1u64;
+        let shards: std::collections::HashSet<usize> =
+            (1..=OVERFLOW_SHARDS as u64).map(|id| shard_of(base | (id << ARENA_BITS))).collect();
+        assert_eq!(shards.len(), OVERFLOW_SHARDS);
     }
 }
