@@ -1017,12 +1017,15 @@ impl WorkerThread {
     /// local deque or stolen from peers are re-injected so other workers can run them;
     /// foreign jobs in shared lanes are rotated back to the end of their lane.
     fn find_work_isolated(&self, tag: u64) -> Option<JobRef> {
-        // SAFETY: an arena outlives every worker running inside it.
-        if let Some(arena) = unsafe { arena::from_tag(tag) }
-            && let Some(job) = arena.take_overflow_for(tag)
-        {
-            return Some(job);
-        }
+        self.find_work_in_region(tag, true)
+    }
+
+    /// Work search inside region `tag`. With `overflow` false the arena's overflow queue is
+    /// skipped: a worker waiting on one job must not run refused jobs that belong to frames
+    /// further up its own stack, because each would nest another wait.
+    fn find_work_in_region(&self, tag: u64, overflow: bool) -> Option<JobRef> {
+        // Own deque first: popping the newest local job keeps nesting depth logarithmic, as in
+        // plain work stealing. Refused jobs in the overflow queue come next.
         while let Some(job) = self.deque.pop().or_else(|| self.spawned.pop()) {
             if job.tag() == tag {
                 self.counters().local_pops.fetch_add(1, Ordering::Relaxed);
@@ -1031,6 +1034,13 @@ impl WorkerThread {
             self.reinject(job);
         }
         if let Some(job) = self.pop_targeted_tagged(tag) {
+            return Some(job);
+        }
+        if overflow
+            // SAFETY: an arena outlives every worker running inside it.
+            && let Some(arena) = unsafe { arena::from_tag(tag) }
+            && let Some(job) = arena.take_overflow_for(tag)
+        {
             return Some(job);
         }
 
@@ -1296,6 +1306,37 @@ impl WorkerThread {
         if let (Some(arena), Some(permit)) = (&arena, permit) {
             arena.leave(permit);
         }
+    }
+
+    /// Waits for `latch` like [`wait_until`](Self::wait_until), but inside an arena first takes
+    /// back job `id` when a worker that could not enter the arena refused it into the overflow
+    /// queue. Returns that job, unrun, for the caller to run inline.
+    ///
+    /// Without this, a member waiting on a refused job would run the oldest overflow jobs
+    /// instead, each nested in the wait frame of the previous one; with a busy outside worker
+    /// stealing and being refused in a loop, that nesting grows until the stack overflows.
+    pub(crate) fn wait_reclaiming<L: Probe + ?Sized>(&self, latch: &L, id: *const ()) -> Option<JobRef> {
+        let tag = self.isolation.get();
+        // SAFETY: an arena outlives every worker running inside one of its regions.
+        let Some(arena) = (tag != 0).then(|| unsafe { arena::from_tag(tag) }).flatten() else {
+            self.wait_until(latch);
+            return None;
+        };
+        let mut idle = IdleState::default();
+        while !latch.probe() {
+            if let Some(job) = arena.reclaim(tag, id) {
+                self.end_idle(&mut idle, true);
+                return Some(job);
+            }
+            if let Some(job) = self.find_work_in_region(tag, false) {
+                self.end_idle(&mut idle, true);
+                self.execute(job);
+            } else {
+                self.idle_step(&mut idle, &|| latch.probe() || arena.has_overflow_for(tag));
+            }
+        }
+        self.end_idle(&mut idle, false);
+        None
     }
 
     /// Executes other work until `latch` is set.

@@ -178,6 +178,23 @@ impl<T: Tagged> Overflow<T> {
         item
     }
 
+    /// Takes the newest item of region `tag` satisfying `matches`.
+    pub(crate) fn take_matching(&self, tag: u64, matches: impl Fn(&T) -> bool) -> Option<T> {
+        if self.is_empty() {
+            return None;
+        }
+        let shard = &self.shards[shard_of(tag)];
+        if shard.len.load(SyncOrdering::SeqCst) == 0 {
+            return None;
+        }
+        let mut items = Self::lock(shard);
+        let position = items.iter().rposition(|item| item.region() == tag && matches(item))?;
+        let item = items.remove(position);
+        shard.len.store(items.len(), SyncOrdering::SeqCst);
+        self.pending.fetch_sub(1, SyncOrdering::SeqCst);
+        item
+    }
+
     /// True if an item of region `tag` is queued.
     pub(crate) fn contains(&self, tag: u64) -> bool {
         if self.is_empty() {
@@ -489,6 +506,12 @@ impl ArenaShared {
     /// queued for the worker waiting in that region, or for the pool once a permit frees up.
     pub(crate) fn take_overflow_for(&self, tag: u64) -> Option<JobRef> {
         self.overflow.take(tag)
+    }
+
+    /// Takes job `id` of region `tag` back from the overflow queue, if a worker that could not
+    /// enter the arena left it there. The job has not run; the caller runs it inline.
+    pub(crate) fn reclaim(&self, tag: u64, id: *const ()) -> Option<JobRef> {
+        self.overflow.take_matching(tag, |job| job.id() == id)
     }
 
     /// True if an overflow job of region `tag` is queued.

@@ -60,7 +60,11 @@ where
                 }
                 Some(job) => worker.execute(job),
                 None => {
-                    worker.wait_until(&job_b.latch);
+                    if worker.wait_reclaiming(&job_b.latch, job_b_id).is_some() {
+                        // Refused by a worker outside the arena and never run: run it here.
+                        let result_b = job_b.run_inline(injected);
+                        return (result_a, result_b);
+                    }
                     break;
                 }
             }
