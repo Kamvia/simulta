@@ -47,7 +47,9 @@ where
         let result_a = match unwind::halt_unwinding(|| oper_a(FnContext { migrated: injected })) {
             Ok(value) => value,
             Err(payload) => {
-                worker.wait_until(&job_b.latch);
+                // `job_b` either runs elsewhere (wait for it) or was refused by a worker outside
+                // the arena and is still queued: take it back unrun, nothing else refers to it.
+                let _ = worker.wait_reclaiming(&job_b.latch, job_b_id);
                 unwind::resume_unwinding(payload);
             }
         };
